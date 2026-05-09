@@ -37,6 +37,22 @@ mailctl --help
 mailctl init --database-url 'postgres://mailadmin:password@127.0.0.1/mailserver'
 ```
 
+`~/.config/mailctl/config.toml` の例:
+
+```toml
+database_url = "postgres://mailadmin:password@127.0.0.1:5432/mailserver"
+```
+
+手動で作成する場合:
+
+```bash
+mkdir -p ~/.config/mailctl
+chmod 700 ~/.config/mailctl
+printf '%s\n' 'database_url = "postgres://mailadmin:password@127.0.0.1:5432/mailserver"' \
+  > ~/.config/mailctl/config.toml
+chmod 600 ~/.config/mailctl/config.toml
+```
+
 一時的に環境変数だけで使う例:
 
 ```bash
