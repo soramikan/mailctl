@@ -1,6 +1,6 @@
 # mailctl
 
-`mailctl` は、Postfix / Dovecot / OpenDKIM 構成で使う PostgreSQL 管理用CLIです。対象は次のスキーマです。
+`mailctl` は、Postfix / Dovecot / OpenDKIM 構成で使う管理用CLIです。仮想メールボックス管理はPostgreSQL、OpenDKIM管理はローカルの設定ファイルを対象にします。
 
 - `domains(id, name, active)`
 - `mailboxes(id, domain_id, local_part, password_hash, quota_bytes, active)`
@@ -151,6 +151,110 @@ mailctl alias delete 1 --yes
 
 `aliases` テーブルは同じ `source` に複数行を持てるため、更新と削除は安定した `id` で行います。
 
+## OpenDKIM管理
+
+OpenDKIMはDBではなく、ローカルの `KeyTable`, `SigningTable`, `TrustedHosts` と鍵ファイルで管理します。既定の場所は次の通りです。
+
+```text
+/etc/opendkim/KeyTable
+/etc/opendkim/SigningTable
+/etc/opendkim/TrustedHosts
+/etc/opendkim/keys/<domain>/<selector>.private
+/etc/opendkim/keys/<domain>/<selector>.txt
+```
+
+別のディレクトリで管理する場合は、各コマンドに `--config-dir` や `--keys-dir` を指定します。
+
+### TrustedHosts
+
+TrustedHostsを確認・追加・削除する例:
+
+```bash
+mailctl opendkim trusted-host list
+mailctl opendkim trusted-host add mail.example.com
+mailctl opendkim trusted-host add 203.0.113.10
+mailctl opendkim trusted-host delete 203.0.113.10 --yes
+```
+
+書き込み前に変更後のファイル内容だけ確認する場合:
+
+```bash
+mailctl opendkim trusted-host add mail.example.com --dry-run
+```
+
+### DKIM鍵生成
+
+`opendkim-genkey` を使って鍵を生成し、`KeyTable` と `SigningTable` を更新します。
+
+```bash
+sudo mailctl opendkim key generate example.com \
+  --selector mail \
+  --keys-dir /etc/opendkim/keys \
+  --config-dir /etc/opendkim \
+  --chown opendkim:opendkim
+```
+
+生成先:
+
+```text
+/etc/opendkim/keys/example.com/mail.private
+/etc/opendkim/keys/example.com/mail.txt
+```
+
+既存ファイルを上書きする場合は `--force` を付けます。鍵ファイルだけ生成してテーブルを更新しない場合は `--no-tables` を使います。事前確認だけなら `--dry-run` を使います。
+
+既存の鍵を `KeyTable` と `SigningTable` に登録する場合:
+
+```bash
+mailctl opendkim key add example.com \
+  --selector mail \
+  --private-key-path /etc/opendkim/keys/example.com/mail.private \
+  --dns-txt 'v=DKIM1; k=rsa; p=PUBLIC_KEY'
+```
+
+公開鍵だけを渡すこともできます。
+
+```bash
+mailctl opendkim key add example.com \
+  --selector mail \
+  --private-key-path /etc/opendkim/keys/example.com/mail.private \
+  --public-key 'PUBLIC_KEY'
+```
+
+`key add` は `KeyTable` / `SigningTable` に加えて、秘密鍵パスと同じ場所の `.txt` ファイルも作成または更新します。上の例では `/etc/opendkim/keys/example.com/mail.txt` が対象です。
+
+鍵の確認とDNS TXT出力:
+
+```bash
+mailctl opendkim key list
+mailctl opendkim key show example.com --selector mail
+mailctl opendkim key dns example.com --selector mail
+mailctl opendkim key delete example.com --selector mail --yes
+```
+
+`key dns` の出力例:
+
+```text
+mail._domainkey.example.com TXT "v=DKIM1; k=rsa; p=PUBLIC_KEY"
+```
+
+### OpenDKIM設定ファイル確認
+
+現在の `KeyTable`, `SigningTable`, `TrustedHosts` をまとめて表示します。
+
+```bash
+mailctl opendkim render-config --config-dir /etc/opendkim
+```
+
+`/etc/opendkim.conf` では次のように参照します。
+
+```ini
+KeyTable                /etc/opendkim/KeyTable
+SigningTable            refile:/etc/opendkim/SigningTable
+ExternalIgnoreList      /etc/opendkim/TrustedHosts
+InternalHosts           /etc/opendkim/TrustedHosts
+```
+
 ## 読み取り専用SQL
 
 高水準コマンドで足りない確認には `query` を使えます。
@@ -168,6 +272,7 @@ mailctl --json query 'SELECT domain FROM postfix_domains ORDER BY domain'
 mailctl --json domain list
 mailctl --json mailbox show info@example.com
 mailctl --json alias add abuse@example.com info@example.com
+mailctl --json opendkim key list
 ```
 
 成功時の `data` はコマンドごとの結果です。リスト系は配列、作成/更新/表示は単一オブジェクトを返します。
@@ -197,4 +302,6 @@ JOIN domains ON domains.id = aliases.domain_id
 WHERE aliases.active = true AND domains.active = true;
 ```
 
-`mailctl` 実行ユーザーには `mailadmin` 相当の書き込み権限が必要です。Postfix/Dovecot本体から使うDBユーザーは、共有手順どおり `mailreader` の読み取り権限だけに分けてください。
+PostgreSQLを使うコマンドでは、`mailctl` 実行ユーザーに `mailadmin` 相当の書き込み権限が必要です。Postfix/Dovecot本体から使うDBユーザーは、共有手順どおり `mailreader` の読み取り権限だけに分けてください。
+
+OpenDKIMのローカルファイルを書き換えるコマンドでは、対象ファイルへ書き込めるOS権限が必要です。通常は `/etc/opendkim` 配下を編集するため `sudo` で実行します。

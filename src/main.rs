@@ -11,11 +11,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const DEFAULT_QUOTA_BYTES: i64 = 1_073_741_824;
+const DEFAULT_OPENDKIM_KEYS_DIR: &str = "/etc/opendkim/keys";
+const DEFAULT_OPENDKIM_CONFIG_DIR: &str = "/etc/opendkim";
+const DEFAULT_DKIM_SELECTOR: &str = "mail";
+const DEFAULT_DKIM_BITS: u16 = 2048;
 
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "Manage the PostgreSQL-backed virtual mail schema for Postfix and Dovecot"
+    about = "Manage Postfix/Dovecot PostgreSQL mail data and local OpenDKIM files"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Emit a stable JSON envelope")]
@@ -53,6 +57,14 @@ enum Commands {
     Alias {
         #[command(subcommand)]
         command: AliasCommands,
+    },
+    #[command(
+        name = "opendkim",
+        about = "Manage local OpenDKIM keys, KeyTable, SigningTable, and TrustedHosts"
+    )]
+    OpenDkim {
+        #[command(subcommand)]
+        command: OpenDkimCommands,
     },
     #[command(about = "Run a read-only SELECT/WITH query and return rows")]
     Query(QueryArgs),
@@ -179,6 +191,143 @@ enum AliasCommands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum OpenDkimCommands {
+    #[command(about = "Manage DKIM keys")]
+    Key {
+        #[command(subcommand)]
+        command: DkimKeyCommands,
+    },
+    #[command(name = "trusted-host", about = "Manage OpenDKIM TrustedHosts entries")]
+    TrustedHost {
+        #[command(subcommand)]
+        command: TrustedHostCommands,
+    },
+    #[command(
+        name = "render-config",
+        about = "Print local KeyTable, SigningTable, and TrustedHosts"
+    )]
+    RenderConfig(RenderOpenDkimConfigArgs),
+}
+
+#[derive(Subcommand, Debug)]
+enum DkimKeyCommands {
+    #[command(about = "List DKIM keys")]
+    List {
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+        #[arg(long, value_name = "DOMAIN", help = "Filter by domain")]
+        domain: Option<String>,
+    },
+    #[command(about = "Show one DKIM key")]
+    Show {
+        domain: String,
+        #[arg(long, default_value = DEFAULT_DKIM_SELECTOR)]
+        selector: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+    },
+    #[command(about = "Add or replace local KeyTable and SigningTable entries")]
+    Add {
+        domain: String,
+        #[arg(long, default_value = DEFAULT_DKIM_SELECTOR)]
+        selector: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        private_key_path: PathBuf,
+        #[arg(long, value_name = "TXT", conflicts_with = "public_key")]
+        dns_txt: Option<String>,
+        #[arg(long, value_name = "KEY", conflicts_with = "dns_txt")]
+        public_key: Option<String>,
+        #[arg(long, help = "Show table changes without writing files")]
+        dry_run: bool,
+    },
+    #[command(about = "Generate a DKIM key and update local OpenDKIM tables")]
+    Generate {
+        domain: String,
+        #[arg(long, default_value = DEFAULT_DKIM_SELECTOR)]
+        selector: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_KEYS_DIR)]
+        keys_dir: PathBuf,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_DKIM_BITS)]
+        bits: u16,
+        #[arg(long, help = "Overwrite existing key files")]
+        force: bool,
+        #[arg(
+            long,
+            value_name = "USER:GROUP",
+            help = "Run chown for generated key files"
+        )]
+        chown: Option<String>,
+        #[arg(
+            long,
+            help = "Generate key files without updating KeyTable or SigningTable"
+        )]
+        no_tables: bool,
+        #[arg(
+            long,
+            help = "Show intended paths and table changes without writing files"
+        )]
+        dry_run: bool,
+    },
+    #[command(about = "Remove local KeyTable and SigningTable entries")]
+    Delete {
+        domain: String,
+        #[arg(long, default_value = DEFAULT_DKIM_SELECTOR)]
+        selector: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+        #[arg(long, help = "Confirm deletion")]
+        yes: bool,
+        #[arg(long, help = "Show table changes without writing files")]
+        dry_run: bool,
+    },
+    #[command(about = "Print the DNS TXT record for a DKIM key")]
+    Dns {
+        domain: String,
+        #[arg(long, default_value = DEFAULT_DKIM_SELECTOR)]
+        selector: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TrustedHostCommands {
+    #[command(about = "List TrustedHosts entries")]
+    List {
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+    },
+    #[command(about = "Add a TrustedHosts entry")]
+    Add {
+        host: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+        #[arg(long, help = "Show file changes without writing")]
+        dry_run: bool,
+    },
+    #[command(about = "Delete a TrustedHosts entry")]
+    Delete {
+        host: String,
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+        config_dir: PathBuf,
+        #[arg(long, help = "Confirm deletion")]
+        yes: bool,
+        #[arg(long, help = "Show file changes without writing")]
+        dry_run: bool,
+    },
+}
+
+#[derive(Parser, Debug)]
+struct RenderOpenDkimConfigArgs {
+    #[arg(long, value_name = "DIR", default_value = DEFAULT_OPENDKIM_CONFIG_DIR)]
+    config_dir: PathBuf,
+}
+
 #[derive(Parser, Debug)]
 struct QueryArgs {
     #[arg(value_name = "SQL", help = "Read-only SELECT or WITH query")]
@@ -236,6 +385,25 @@ struct MailAlias {
     active: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct DkimKey {
+    id: i32,
+    domain: String,
+    selector: String,
+    key_name: String,
+    private_key_path: String,
+    public_key: String,
+    dns_txt: String,
+    active: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TrustedHost {
+    id: i32,
+    host: String,
+    active: bool,
+}
+
 fn main() {
     let cli = Cli::parse();
     let json_output = cli.json;
@@ -283,6 +451,7 @@ fn run(cli: Cli) -> Result<CommandOutput> {
             let mut client = connect(&cli.database_url)?;
             run_alias(&mut client, command)
         }
+        Commands::OpenDkim { command } => run_opendkim(command),
         Commands::Query(args) => {
             let mut client = connect(&cli.database_url)?;
             run_query(&mut client, args)
@@ -622,6 +791,717 @@ fn run_alias(client: &mut Client, command: AliasCommands) -> Result<CommandOutpu
             })
         }
     }
+}
+
+fn run_opendkim(command: OpenDkimCommands) -> Result<CommandOutput> {
+    match command {
+        OpenDkimCommands::Key { command } => run_dkim_key(command),
+        OpenDkimCommands::TrustedHost { command } => run_trusted_host(command),
+        OpenDkimCommands::RenderConfig(args) => render_opendkim_config(args),
+    }
+}
+
+fn run_dkim_key(command: DkimKeyCommands) -> Result<CommandOutput> {
+    match command {
+        DkimKeyCommands::List { config_dir, domain } => {
+            let domain = domain.map(|value| normalize_domain(&value)).transpose()?;
+            let keys = list_local_dkim_keys(&config_dir, domain.as_deref())?;
+            Ok(CommandOutput {
+                text: format_dkim_keys(&keys),
+                data: json!(keys),
+            })
+        }
+        DkimKeyCommands::Show {
+            domain,
+            selector,
+            config_dir,
+        } => {
+            let domain = normalize_domain(&domain)?;
+            let selector = normalize_selector(&selector)?;
+            let key = get_local_dkim_key(&config_dir, &domain, &selector)?;
+            Ok(CommandOutput {
+                text: format_dkim_keys(std::slice::from_ref(&key)),
+                data: json!(key),
+            })
+        }
+        DkimKeyCommands::Add {
+            domain,
+            selector,
+            config_dir,
+            private_key_path,
+            dns_txt,
+            public_key,
+            dry_run,
+        } => {
+            let domain = normalize_domain(&domain)?;
+            let selector = normalize_selector(&selector)?;
+            let key_material = resolve_dkim_material(dns_txt, public_key)?;
+            let key = dkim_key_from_material(
+                &domain,
+                &selector,
+                &private_key_path,
+                &key_material.public_key,
+                &key_material.dns_txt,
+            );
+            let dns_file = write_dkim_txt_record(
+                &private_key_path,
+                &domain,
+                &selector,
+                &key_material.dns_txt,
+                dry_run,
+            )?;
+            let update = upsert_local_dkim_tables(&config_dir, &key, dry_run)?;
+            Ok(CommandOutput {
+                text: if dry_run {
+                    format!("Would add DKIM key {} for {}", key.selector, key.domain)
+                } else {
+                    format!("Added DKIM key {} for {}", key.selector, key.domain)
+                },
+                data: json!({ "key": key, "dns_file": dns_file, "tables": update }),
+            })
+        }
+        DkimKeyCommands::Generate {
+            domain,
+            selector,
+            keys_dir,
+            config_dir,
+            bits,
+            force,
+            chown,
+            no_tables,
+            dry_run,
+        } => generate_dkim_key(
+            &domain,
+            &selector,
+            &keys_dir,
+            &config_dir,
+            bits,
+            force,
+            chown,
+            no_tables,
+            dry_run,
+        ),
+        DkimKeyCommands::Delete {
+            domain,
+            selector,
+            config_dir,
+            yes,
+            dry_run,
+        } => {
+            if !yes && !dry_run {
+                bail!("DKIM key delete edits local tables; pass --yes to confirm");
+            }
+            let domain = normalize_domain(&domain)?;
+            let selector = normalize_selector(&selector)?;
+            let update = delete_local_dkim_table_entries(&config_dir, &domain, &selector, dry_run)?;
+            Ok(CommandOutput {
+                text: if dry_run {
+                    format!("Would delete DKIM table entries {selector} for {domain}")
+                } else {
+                    format!("Deleted DKIM table entries {selector} for {domain}")
+                },
+                data: update,
+            })
+        }
+        DkimKeyCommands::Dns {
+            domain,
+            selector,
+            config_dir,
+        } => {
+            let domain = normalize_domain(&domain)?;
+            let selector = normalize_selector(&selector)?;
+            let key = get_local_dkim_key(&config_dir, &domain, &selector)?;
+            if key.dns_txt.is_empty() {
+                bail!(
+                    "DNS TXT value was not found; expected a .txt file next to {}",
+                    key.private_key_path
+                );
+            }
+            let record = format_dkim_dns_record(&key);
+            Ok(CommandOutput {
+                text: record.clone(),
+                data: json!({
+                    "domain": key.domain,
+                    "selector": key.selector,
+                    "name": key.key_name,
+                    "value": key.dns_txt,
+                    "record": record,
+                }),
+            })
+        }
+    }
+}
+
+fn run_trusted_host(command: TrustedHostCommands) -> Result<CommandOutput> {
+    match command {
+        TrustedHostCommands::List { config_dir } => {
+            let hosts = list_local_trusted_hosts(&config_dir)?;
+            Ok(CommandOutput {
+                text: format_trusted_hosts(&hosts),
+                data: json!(hosts),
+            })
+        }
+        TrustedHostCommands::Add {
+            host,
+            config_dir,
+            dry_run,
+        } => {
+            let host = normalize_trusted_host(&host)?;
+            let update = upsert_local_trusted_host(&config_dir, &host, dry_run)?;
+            Ok(CommandOutput {
+                text: if dry_run {
+                    format!("Would add TrustedHosts entry {host}")
+                } else {
+                    format!("Added TrustedHosts entry {host}")
+                },
+                data: update,
+            })
+        }
+        TrustedHostCommands::Delete {
+            host,
+            config_dir,
+            yes,
+            dry_run,
+        } => {
+            if !yes && !dry_run {
+                bail!("TrustedHosts delete edits a local file; pass --yes to confirm");
+            }
+            let host = normalize_trusted_host(&host)?;
+            let update = delete_local_trusted_host(&config_dir, &host, dry_run)?;
+            Ok(CommandOutput {
+                text: if dry_run {
+                    format!("Would delete TrustedHosts entry {host}")
+                } else {
+                    format!("Deleted TrustedHosts entry {host}")
+                },
+                data: update,
+            })
+        }
+    }
+}
+
+fn generate_dkim_key(
+    domain: &str,
+    selector: &str,
+    keys_dir: &Path,
+    config_dir: &Path,
+    bits: u16,
+    force: bool,
+    chown: Option<String>,
+    no_tables: bool,
+    dry_run: bool,
+) -> Result<CommandOutput> {
+    if bits < 1024 {
+        bail!("--bits must be at least 1024");
+    }
+    let domain = normalize_domain(domain)?;
+    let selector = normalize_selector(selector)?;
+    let chown = chown
+        .map(|value| normalize_chown_spec(&value))
+        .transpose()?;
+    let key_dir = keys_dir.join(&domain);
+    let private_key_path = key_dir.join(format!("{selector}.private"));
+    let txt_path = key_dir.join(format!("{selector}.txt"));
+
+    if dry_run {
+        let planned_key = dkim_key_from_material(
+            &domain,
+            &selector,
+            &private_key_path,
+            "PUBLIC_KEY",
+            "v=DKIM1; k=rsa; p=PUBLIC_KEY",
+        );
+        let planned_update = if no_tables {
+            Value::Null
+        } else {
+            upsert_local_dkim_tables(config_dir, &planned_key, true)?
+        };
+        return Ok(CommandOutput {
+            text: format!(
+                "Would run opendkim-genkey for {domain} selector {selector} into {}",
+                key_dir.display()
+            ),
+            data: json!({
+                "dry_run": true,
+                "domain": domain,
+                "selector": selector,
+                "bits": bits,
+                "key_dir": key_dir,
+                "private_key_path": private_key_path,
+                "txt_path": txt_path,
+                "table_update": !no_tables,
+                "tables": planned_update,
+            }),
+        });
+    }
+
+    if !command_exists("opendkim-genkey") {
+        bail!("opendkim-genkey is not on PATH");
+    }
+
+    if !force && (private_key_path.exists() || txt_path.exists()) {
+        bail!(
+            "key files already exist under {}; pass --force to overwrite",
+            key_dir.display()
+        );
+    }
+
+    fs::create_dir_all(&key_dir)
+        .with_context(|| format!("failed to create {}", key_dir.display()))?;
+    set_directory_permissions(&key_dir)?;
+
+    let mut command = ProcessCommand::new("opendkim-genkey");
+    command
+        .arg("-b")
+        .arg(bits.to_string())
+        .arg("-s")
+        .arg(&selector)
+        .arg("-d")
+        .arg(&domain)
+        .arg("-D")
+        .arg(&key_dir);
+
+    let output = command.output().context("failed to run opendkim-genkey")?;
+    if !output.status.success() {
+        bail!(
+            "opendkim-genkey failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    set_private_key_permissions(&private_key_path)?;
+    if let Some(chown) = chown.as_deref() {
+        chown_generated_key_files(chown, &private_key_path, &txt_path)?;
+    }
+
+    let txt_content = fs::read_to_string(&txt_path)
+        .with_context(|| format!("failed to read {}", txt_path.display()))?;
+    let key_material = parse_opendkim_txt(&txt_content)?;
+
+    let table_update = if no_tables {
+        Value::Null
+    } else {
+        let key = dkim_key_from_material(
+            &domain,
+            &selector,
+            &private_key_path,
+            &key_material.public_key,
+            &key_material.dns_txt,
+        );
+        upsert_local_dkim_tables(config_dir, &key, false)?
+    };
+
+    let record = format!(
+        "{} TXT \"{}\"",
+        dkim_key_name(&domain, &selector),
+        key_material.dns_txt
+    );
+    Ok(CommandOutput {
+        text: format!(
+            "Generated DKIM key for {domain}\nPrivate key: {}\nDNS TXT: {record}",
+            private_key_path.display()
+        ),
+        data: json!({
+            "domain": domain,
+            "selector": selector,
+            "bits": bits,
+            "private_key_path": private_key_path,
+            "txt_path": txt_path,
+            "dns_record": record,
+            "public_key": key_material.public_key,
+            "tables": table_update,
+        }),
+    })
+}
+
+fn render_opendkim_config(args: RenderOpenDkimConfigArgs) -> Result<CommandOutput> {
+    let paths = opendkim_paths(&args.config_dir);
+    let files = [
+        (
+            "KeyTable",
+            paths.key_table.clone(),
+            read_file_or_empty(&paths.key_table)?,
+        ),
+        (
+            "SigningTable",
+            paths.signing_table.clone(),
+            read_file_or_empty(&paths.signing_table)?,
+        ),
+        (
+            "TrustedHosts",
+            paths.trusted_hosts.clone(),
+            read_file_or_empty(&paths.trusted_hosts)?,
+        ),
+    ];
+
+    let text = files
+        .iter()
+        .map(|(name, path, content)| format!("== {} ({}) ==\n{}", name, path.display(), content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let data = files
+        .iter()
+        .map(|(name, path, content)| {
+            json!({
+                "name": name,
+                "path": path,
+                "content": content,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    Ok(CommandOutput {
+        text,
+        data: json!({ "config_dir": args.config_dir, "files": data }),
+    })
+}
+
+#[derive(Debug)]
+struct OpenDkimPaths {
+    key_table: PathBuf,
+    signing_table: PathBuf,
+    trusted_hosts: PathBuf,
+}
+
+fn opendkim_paths(config_dir: &Path) -> OpenDkimPaths {
+    OpenDkimPaths {
+        key_table: config_dir.join("KeyTable"),
+        signing_table: config_dir.join("SigningTable"),
+        trusted_hosts: config_dir.join("TrustedHosts"),
+    }
+}
+
+fn list_local_dkim_keys(config_dir: &Path, domain_filter: Option<&str>) -> Result<Vec<DkimKey>> {
+    let paths = opendkim_paths(config_dir);
+    let lines = read_lines_if_exists(&paths.key_table)?;
+    let mut keys = Vec::new();
+
+    for (index, raw_line) in lines.iter().enumerate() {
+        let Some(line) = active_line(raw_line) else {
+            continue;
+        };
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 2 {
+            continue;
+        }
+        let key_name = fields[0].to_string();
+        let parts = fields[1].splitn(3, ':').collect::<Vec<_>>();
+        if parts.len() != 3 {
+            continue;
+        }
+        let domain = parts[0].to_string();
+        if let Some(filter) = domain_filter {
+            if domain != filter {
+                continue;
+            }
+        }
+        let selector = parts[1].to_string();
+        let private_key_path = parts[2].to_string();
+        let (public_key, dns_txt) =
+            read_dkim_txt_for_private_key(Path::new(&private_key_path)).unwrap_or_default();
+        keys.push(DkimKey {
+            id: (index + 1) as i32,
+            domain,
+            selector,
+            key_name,
+            private_key_path,
+            public_key,
+            dns_txt,
+            active: true,
+        });
+    }
+
+    Ok(keys)
+}
+
+fn get_local_dkim_key(config_dir: &Path, domain: &str, selector: &str) -> Result<DkimKey> {
+    list_local_dkim_keys(config_dir, Some(domain))?
+        .into_iter()
+        .find(|key| key.selector == selector)
+        .with_context(|| {
+            format!(
+                "DKIM key not found in {}: {selector} for {domain}",
+                opendkim_paths(config_dir).key_table.display()
+            )
+        })
+}
+
+fn dkim_key_from_material(
+    domain: &str,
+    selector: &str,
+    private_key_path: &Path,
+    public_key: &str,
+    dns_txt: &str,
+) -> DkimKey {
+    DkimKey {
+        id: 0,
+        domain: domain.to_string(),
+        selector: selector.to_string(),
+        key_name: dkim_key_name(domain, selector),
+        private_key_path: private_key_path.to_string_lossy().to_string(),
+        public_key: public_key.to_string(),
+        dns_txt: dns_txt.to_string(),
+        active: true,
+    }
+}
+
+fn upsert_local_dkim_tables(config_dir: &Path, key: &DkimKey, dry_run: bool) -> Result<Value> {
+    let paths = opendkim_paths(config_dir);
+    let key_line = format!(
+        "{} {}:{}:{}",
+        key.key_name, key.domain, key.selector, key.private_key_path
+    );
+    let signing_line = format!("*@{} {}", key.domain, key.key_name);
+
+    let key_table = upsert_config_line(
+        read_lines_if_exists(&paths.key_table)?,
+        |line| {
+            active_line(line)
+                .is_some_and(|line| line.split_whitespace().next() == Some(key.key_name.as_str()))
+        },
+        key_line,
+    );
+    let signing_pattern = format!("*@{}", key.domain);
+    let signing_table = upsert_config_line(
+        read_lines_if_exists(&paths.signing_table)?,
+        |line| {
+            let Some(line) = active_line(line) else {
+                return false;
+            };
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            fields
+                .first()
+                .is_some_and(|field| *field == signing_pattern.as_str())
+                || fields
+                    .get(1)
+                    .is_some_and(|field| *field == key.key_name.as_str())
+        },
+        signing_line,
+    );
+
+    if !dry_run {
+        write_lines(&paths.key_table, &key_table)?;
+        write_lines(&paths.signing_table, &signing_table)?;
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "key_table": {
+            "path": paths.key_table,
+            "content": join_lines(&key_table),
+        },
+        "signing_table": {
+            "path": paths.signing_table,
+            "content": join_lines(&signing_table),
+        }
+    }))
+}
+
+fn delete_local_dkim_table_entries(
+    config_dir: &Path,
+    domain: &str,
+    selector: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    let paths = opendkim_paths(config_dir);
+    let key_name = dkim_key_name(domain, selector);
+    let key_table = remove_config_lines(read_lines_if_exists(&paths.key_table)?, |line| {
+        active_line(line)
+            .is_some_and(|line| line.split_whitespace().next() == Some(key_name.as_str()))
+    });
+    let signing_pattern = format!("*@{domain}");
+    let signing_table = remove_config_lines(read_lines_if_exists(&paths.signing_table)?, |line| {
+        let Some(line) = active_line(line) else {
+            return false;
+        };
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        fields
+            .first()
+            .is_some_and(|field| *field == signing_pattern.as_str())
+            || fields
+                .get(1)
+                .is_some_and(|field| *field == key_name.as_str())
+    });
+
+    if !dry_run {
+        write_lines(&paths.key_table, &key_table)?;
+        write_lines(&paths.signing_table, &signing_table)?;
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "key_table": {
+            "path": paths.key_table,
+            "content": join_lines(&key_table),
+        },
+        "signing_table": {
+            "path": paths.signing_table,
+            "content": join_lines(&signing_table),
+        }
+    }))
+}
+
+fn list_local_trusted_hosts(config_dir: &Path) -> Result<Vec<TrustedHost>> {
+    let paths = opendkim_paths(config_dir);
+    let lines = read_lines_if_exists(&paths.trusted_hosts)?;
+    Ok(lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            active_line(line).map(|host| TrustedHost {
+                id: (index + 1) as i32,
+                host: host.to_string(),
+                active: true,
+            })
+        })
+        .collect())
+}
+
+fn upsert_local_trusted_host(config_dir: &Path, host: &str, dry_run: bool) -> Result<Value> {
+    let paths = opendkim_paths(config_dir);
+    let lines = upsert_config_line(
+        read_lines_if_exists(&paths.trusted_hosts)?,
+        |line| active_line(line) == Some(host),
+        host.to_string(),
+    );
+    if !dry_run {
+        write_lines(&paths.trusted_hosts, &lines)?;
+    }
+    Ok(json!({
+        "dry_run": dry_run,
+        "trusted_hosts": {
+            "path": paths.trusted_hosts,
+            "content": join_lines(&lines),
+        }
+    }))
+}
+
+fn delete_local_trusted_host(config_dir: &Path, host: &str, dry_run: bool) -> Result<Value> {
+    let paths = opendkim_paths(config_dir);
+    let lines = remove_config_lines(read_lines_if_exists(&paths.trusted_hosts)?, |line| {
+        active_line(line) == Some(host)
+    });
+    if !dry_run {
+        write_lines(&paths.trusted_hosts, &lines)?;
+    }
+    Ok(json!({
+        "dry_run": dry_run,
+        "trusted_hosts": {
+            "path": paths.trusted_hosts,
+            "content": join_lines(&lines),
+        }
+    }))
+}
+
+fn read_dkim_txt_for_private_key(private_key_path: &Path) -> Result<(String, String)> {
+    let txt_path = dkim_txt_path_for_private_key(private_key_path);
+    let content = fs::read_to_string(&txt_path)
+        .with_context(|| format!("failed to read {}", txt_path.display()))?;
+    let material = parse_opendkim_txt(&content)?;
+    Ok((material.public_key, material.dns_txt))
+}
+
+fn write_dkim_txt_record(
+    private_key_path: &Path,
+    domain: &str,
+    selector: &str,
+    dns_txt: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    let txt_path = dkim_txt_path_for_private_key(private_key_path);
+    let content = format!(
+        "{} IN TXT ( \"{}\" )\n",
+        dkim_key_name(domain, selector),
+        dns_txt
+    );
+    if !dry_run {
+        if let Some(parent) = txt_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        fs::write(&txt_path, &content)
+            .with_context(|| format!("failed to write {}", txt_path.display()))?;
+    }
+    Ok(json!({
+        "dry_run": dry_run,
+        "path": txt_path,
+        "content": content,
+    }))
+}
+
+fn dkim_txt_path_for_private_key(private_key_path: &Path) -> PathBuf {
+    private_key_path.with_extension("txt")
+}
+
+fn active_line(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+fn upsert_config_line<F>(
+    mut lines: Vec<String>,
+    matches_existing: F,
+    new_line: String,
+) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut replaced = false;
+    for line in &mut lines {
+        if matches_existing(line) {
+            *line = new_line.clone();
+            replaced = true;
+        }
+    }
+    if !replaced {
+        lines.push(new_line);
+    }
+    lines
+}
+
+fn remove_config_lines<F>(lines: Vec<String>, should_remove: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    lines
+        .into_iter()
+        .filter(|line| !should_remove(line))
+        .collect()
+}
+
+fn read_lines_if_exists(path: &Path) -> Result<Vec<String>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn read_file_or_empty(path: &Path) -> Result<String> {
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
+}
+
+fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    fs::write(path, join_lines(lines))
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn join_lines(lines: &[String]) -> String {
+    ensure_trailing_newline(&lines.join("\n"))
 }
 
 fn run_query(client: &mut Client, args: QueryArgs) -> Result<CommandOutput> {
@@ -996,6 +1876,221 @@ fn hash_password_with_doveadm(password: &str) -> Result<String> {
     Ok(hash)
 }
 
+#[derive(Debug)]
+struct DkimMaterial {
+    public_key: String,
+    dns_txt: String,
+}
+
+fn resolve_dkim_material(
+    dns_txt: Option<String>,
+    public_key: Option<String>,
+) -> Result<DkimMaterial> {
+    match (dns_txt, public_key) {
+        (Some(dns_txt), None) => {
+            let dns_txt = normalize_dns_txt_value(&dns_txt)?;
+            let public_key = extract_public_key_from_dns_txt(&dns_txt)?;
+            Ok(DkimMaterial {
+                public_key,
+                dns_txt,
+            })
+        }
+        (None, Some(public_key)) => {
+            let public_key = normalize_public_key(&public_key)?;
+            Ok(DkimMaterial {
+                dns_txt: format!("v=DKIM1; k=rsa; p={public_key}"),
+                public_key,
+            })
+        }
+        (None, None) => bail!("pass --dns-txt or --public-key"),
+        (Some(_), Some(_)) => bail!("pass only one of --dns-txt or --public-key"),
+    }
+}
+
+fn parse_opendkim_txt(content: &str) -> Result<DkimMaterial> {
+    let mut value = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+
+    for ch in content.chars() {
+        if escaped {
+            if in_quote {
+                value.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            value.push(ch);
+        }
+    }
+
+    if value.trim().is_empty() {
+        bail!("OpenDKIM TXT file did not contain quoted DNS TXT data");
+    }
+
+    let dns_txt = normalize_dns_txt_value(&value)?;
+    let public_key = extract_public_key_from_dns_txt(&dns_txt)?;
+    Ok(DkimMaterial {
+        public_key,
+        dns_txt,
+    })
+}
+
+fn normalize_public_key(public_key: &str) -> Result<String> {
+    let public_key = public_key
+        .trim()
+        .trim_matches('"')
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>();
+    if public_key.is_empty() {
+        bail!("public key must not be empty");
+    }
+    if public_key.contains(';') {
+        bail!("public key should contain only the base64 p= value, not the full TXT record");
+    }
+    Ok(public_key)
+}
+
+fn normalize_dns_txt_value(dns_txt: &str) -> Result<String> {
+    let dns_txt = dns_txt
+        .trim()
+        .trim_matches('"')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if dns_txt.is_empty() {
+        bail!("DNS TXT value must not be empty");
+    }
+    if !dns_txt.to_ascii_lowercase().contains("v=dkim1") {
+        bail!("DNS TXT value must contain v=DKIM1");
+    }
+    Ok(dns_txt)
+}
+
+fn extract_public_key_from_dns_txt(dns_txt: &str) -> Result<String> {
+    let value = dns_txt
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("p=").or_else(|| part.strip_prefix("P=")))
+        .unwrap_or_default();
+    normalize_public_key(value).context("DNS TXT value must contain p=<public-key>")
+}
+
+fn normalize_selector(selector: &str) -> Result<String> {
+    let selector = selector.trim().to_ascii_lowercase();
+    if selector.is_empty() {
+        bail!("selector must not be empty");
+    }
+    if selector.contains('@')
+        || selector.contains('/')
+        || selector.contains(':')
+        || selector.contains(char::is_whitespace)
+    {
+        bail!("invalid selector: {selector}");
+    }
+    Ok(selector)
+}
+
+fn normalize_trusted_host(host: &str) -> Result<String> {
+    let host = host.trim().to_string();
+    if host.is_empty() {
+        bail!("TrustedHosts entry must not be empty");
+    }
+    if host.contains(char::is_whitespace) {
+        bail!("TrustedHosts entry must not contain whitespace: {host}");
+    }
+    Ok(host)
+}
+
+fn normalize_chown_spec(chown: &str) -> Result<String> {
+    let chown = chown.trim().to_string();
+    if chown.is_empty() || chown.contains(char::is_whitespace) || !chown.contains(':') {
+        bail!("--chown must be in USER:GROUP form");
+    }
+    Ok(chown)
+}
+
+fn dkim_key_name(domain: &str, selector: &str) -> String {
+    format!("{selector}._domainkey.{domain}")
+}
+
+fn format_dkim_dns_record(key: &DkimKey) -> String {
+    format!("{} TXT \"{}\"", key.key_name, key.dns_txt)
+}
+
+fn ensure_trailing_newline(content: &str) -> String {
+    if content.is_empty() {
+        String::new()
+    } else if content.ends_with('\n') {
+        content.to_string()
+    } else {
+        format!("{content}\n")
+    }
+}
+
+#[cfg(unix)]
+fn set_private_key_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)
+        .with_context(|| format!("failed to read metadata for {}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(path, permissions)
+        .with_context(|| format!("failed to chmod 600 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_private_key_permissions(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_directory_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)
+        .with_context(|| format!("failed to read metadata for {}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o750);
+    fs::set_permissions(path, permissions)
+        .with_context(|| format!("failed to chmod 750 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_directory_permissions(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn chown_generated_key_files(chown: &str, private_key_path: &Path, txt_path: &Path) -> Result<()> {
+    if !command_exists("chown") {
+        bail!("chown is not on PATH");
+    }
+    let output = ProcessCommand::new("chown")
+        .arg(chown)
+        .arg(private_key_path)
+        .arg(txt_path)
+        .output()
+        .context("failed to run chown")?;
+    if !output.status.success() {
+        bail!(
+            "chown failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn normalize_domain(name: &str) -> Result<String> {
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() {
@@ -1149,6 +2244,31 @@ fn format_aliases(aliases: &[MailAlias]) -> String {
     lines.join("\n")
 }
 
+fn format_dkim_keys(keys: &[DkimKey]) -> String {
+    if keys.is_empty() {
+        return "No DKIM keys found.".to_string();
+    }
+    let mut lines = vec!["id\tdomain\tselector\tprivate_key_path\tactive".to_string()];
+    for key in keys {
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}",
+            key.id, key.domain, key.selector, key.private_key_path, key.active
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_trusted_hosts(hosts: &[TrustedHost]) -> String {
+    if hosts.is_empty() {
+        return "No TrustedHosts entries found.".to_string();
+    }
+    let mut lines = vec!["id\thost\tactive".to_string()];
+    for host in hosts {
+        lines.push(format!("{}\t{}\t{}", host.id, host.host, host.active));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,5 +2301,21 @@ mod tests {
     #[test]
     fn normalize_read_only_sql_rejects_writes() {
         assert!(normalize_read_only_sql("DELETE FROM domains").is_err());
+    }
+
+    #[test]
+    fn parse_opendkim_txt_concatenates_quoted_segments() {
+        let txt = r#"mail._domainkey IN TXT ( "v=DKIM1; k=rsa; "
+          "p=ABC123" ) ; comment"#;
+        let material = parse_opendkim_txt(txt).unwrap();
+        assert_eq!(material.public_key, "ABC123");
+        assert_eq!(material.dns_txt, "v=DKIM1; k=rsa; p=ABC123");
+    }
+
+    #[test]
+    fn public_key_material_builds_dns_txt() {
+        let material = resolve_dkim_material(None, Some(" ABC123\n".to_string())).unwrap();
+        assert_eq!(material.public_key, "ABC123");
+        assert_eq!(material.dns_txt, "v=DKIM1; k=rsa; p=ABC123");
     }
 }
