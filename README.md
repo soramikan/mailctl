@@ -105,6 +105,8 @@ mailctl domain delete example.com --yes
 ## メールボックス管理
 
 メールボックスのパスワードはDovecot用ハッシュとして保存します。
+`mailbox add` と `mailbox set-password` で `--password-hash` / `--password-stdin` を指定しない場合は、端末でパスワードを2回入力し、一致した場合だけ `doveadm pw -s SHA512-CRYPT` でハッシュ化して登録・更新します。
+DBには `{SHA512-CRYPT}$6$...` の形式で保存します。
 
 既存のハッシュを渡す例:
 
@@ -113,10 +115,26 @@ mailctl mailbox add info@example.com \
   --password-hash '{SHA512-CRYPT}$6$rounds=5000$...'
 ```
 
+`--password-hash` に `$6$...` だけを渡した場合も、保存前に `{SHA512-CRYPT}` を補います。
+
+端末で2回入力して作成・更新する例:
+
+```bash
+mailctl mailbox add info@example.com
+mailctl mailbox set-password info@example.com
+```
+
 標準入力から平文パスワードを読み取り、`doveadm pw -s SHA512-CRYPT` でハッシュ化する例:
 
 ```bash
 printf '%s' 'strong-password' | mailctl mailbox add info@example.com --password-stdin
+```
+
+ハッシュだけを生成する例:
+
+```bash
+mailctl mailbox hash-password
+printf '%s' 'strong-password' | mailctl mailbox hash-password --password-stdin
 ```
 
 管理コマンド:
@@ -128,13 +146,14 @@ mailctl mailbox list --all
 mailctl mailbox show info@example.com
 mailctl mailbox set-password info@example.com --password-hash '{SHA512-CRYPT}$6$...'
 printf '%s' 'new-password' | mailctl mailbox set-password info@example.com --password-stdin
+mailctl mailbox hash-password
 mailctl mailbox set-quota info@example.com --quota-bytes 2147483648
 mailctl mailbox disable info@example.com
 mailctl mailbox enable info@example.com
 mailctl mailbox delete info@example.com --yes
 ```
 
-`--password-stdin` は `doveadm` が `PATH` に必要です。シェル履歴やプロセス一覧への露出を避けたい場合は、事前に安全な方法でハッシュを作り、`--password-hash` で渡してください。
+平文パスワードのハッシュ生成には `doveadm` が `PATH` に必要です。`mailbox hash-password` で事前に安全な方法でハッシュを作り、`--password-hash` で渡すこともできます。
 
 ## エイリアス管理
 

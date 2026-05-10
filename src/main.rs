@@ -1,8 +1,9 @@
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -15,6 +16,7 @@ const DEFAULT_OPENDKIM_KEYS_DIR: &str = "/etc/opendkim/keys";
 const DEFAULT_OPENDKIM_CONFIG_DIR: &str = "/etc/opendkim";
 const DEFAULT_DKIM_SELECTOR: &str = "mail";
 const DEFAULT_DKIM_BITS: u16 = 2048;
+const DOVECOT_SHA512_CRYPT_PREFIX: &str = "{SHA512-CRYPT}";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -120,11 +122,16 @@ enum MailboxCommands {
     #[command(about = "Create a mailbox")]
     Add {
         email: String,
-        #[arg(long, value_name = "HASH", conflicts_with = "password_stdin")]
+        #[arg(
+            long,
+            value_name = "HASH",
+            conflicts_with = "password_stdin",
+            help = "Use an existing SHA512-CRYPT hash; $6$ hashes are stored with {SHA512-CRYPT}"
+        )]
         password_hash: Option<String>,
         #[arg(
             long,
-            help = "Read a plain password from stdin and hash it with doveadm"
+            help = "Read one plain password from stdin and hash it with doveadm"
         )]
         password_stdin: bool,
         #[arg(long, value_name = "BYTES", help = "Mailbox quota in bytes")]
@@ -135,11 +142,24 @@ enum MailboxCommands {
     #[command(about = "Replace a mailbox password hash")]
     SetPassword {
         email: String,
-        #[arg(long, value_name = "HASH", conflicts_with = "password_stdin")]
+        #[arg(
+            long,
+            value_name = "HASH",
+            conflicts_with = "password_stdin",
+            help = "Use an existing SHA512-CRYPT hash; $6$ hashes are stored with {SHA512-CRYPT}"
+        )]
         password_hash: Option<String>,
         #[arg(
             long,
-            help = "Read a plain password from stdin and hash it with doveadm"
+            help = "Read one plain password from stdin and hash it with doveadm"
+        )]
+        password_stdin: bool,
+    },
+    #[command(about = "Generate a Dovecot SHA512-CRYPT password hash")]
+    HashPassword {
+        #[arg(
+            long,
+            help = "Read one plain password from stdin instead of prompting twice"
         )]
         password_stdin: bool,
     },
@@ -444,8 +464,12 @@ fn run(cli: Cli) -> Result<CommandOutput> {
             run_domain(&mut client, command)
         }
         Commands::Mailbox { command } => {
-            let mut client = connect(&cli.database_url)?;
-            run_mailbox(&mut client, command)
+            if matches!(command, MailboxCommands::HashPassword { .. }) {
+                run_mailbox_hash_password(command)
+            } else {
+                let mut client = connect(&cli.database_url)?;
+                run_mailbox(&mut client, command)
+            }
         }
         Commands::Alias { command } => {
             let mut client = connect(&cli.database_url)?;
@@ -596,6 +620,25 @@ fn run_domain(client: &mut Client, command: DomainCommands) -> Result<CommandOut
     }
 }
 
+fn run_mailbox_hash_password(command: MailboxCommands) -> Result<CommandOutput> {
+    let MailboxCommands::HashPassword { password_stdin } = command else {
+        unreachable!("only mailbox hash-password is handled without a database connection");
+    };
+    let password = if password_stdin {
+        read_stdin_secret()?
+    } else {
+        read_confirmed_password_from_tty()?
+    };
+    let password_hash = hash_password_with_doveadm(&password)?;
+    Ok(CommandOutput {
+        text: password_hash.clone(),
+        data: json!({
+            "scheme": "SHA512-CRYPT",
+            "password_hash": password_hash
+        }),
+    })
+}
+
 fn run_mailbox(client: &mut Client, command: MailboxCommands) -> Result<CommandOutput> {
     match command {
         MailboxCommands::List { domain, all } => {
@@ -677,6 +720,9 @@ fn run_mailbox(client: &mut Client, command: MailboxCommands) -> Result<CommandO
                 text: format!("Updated password for {}", mailbox.email),
                 data: json!(mailbox),
             })
+        }
+        MailboxCommands::HashPassword { .. } => {
+            unreachable!("hash-password is handled before opening a database connection")
         }
         MailboxCommands::SetQuota { email, quota_bytes } => {
             validate_quota(quota_bytes)?;
@@ -1821,18 +1867,15 @@ fn row_to_alias(row: &Row) -> MailAlias {
 
 fn resolve_password_hash(password_hash: Option<String>, password_stdin: bool) -> Result<String> {
     match (password_hash, password_stdin) {
-        (Some(hash), false) => {
-            let hash = hash.trim().to_string();
-            if hash.is_empty() {
-                bail!("--password-hash must not be empty");
-            }
-            Ok(hash)
-        }
+        (Some(hash), false) => normalize_password_hash(&hash).context("invalid --password-hash"),
         (None, true) => {
             let password = read_stdin_secret()?;
             hash_password_with_doveadm(&password)
         }
-        (None, false) => bail!("pass --password-hash or --password-stdin"),
+        (None, false) => {
+            let password = read_confirmed_password_from_tty()?;
+            hash_password_with_doveadm(&password)
+        }
         (Some(_), true) => bail!("pass only one of --password-hash or --password-stdin"),
     }
 }
@@ -1846,6 +1889,83 @@ fn read_stdin_secret() -> Result<String> {
     if password.is_empty() {
         bail!("stdin password must not be empty");
     }
+    if password.contains(['\r', '\n']) {
+        bail!("stdin password must be a single line");
+    }
+    Ok(password)
+}
+
+fn read_confirmed_password_from_tty() -> Result<String> {
+    let password = read_secret_from_tty("Password: ")?;
+    if password.is_empty() {
+        bail!("password must not be empty");
+    }
+    let confirmation = read_secret_from_tty("Confirm password: ")?;
+    if password != confirmation {
+        bail!("passwords do not match");
+    }
+    Ok(password)
+}
+
+#[cfg(unix)]
+fn read_secret_from_tty(prompt: &str) -> Result<String> {
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("failed to open /dev/tty; pass --password-stdin or --password-hash")?;
+    write!(tty, "{prompt}").context("failed to write password prompt")?;
+    tty.flush().context("failed to flush password prompt")?;
+
+    set_tty_echo(&tty, false)?;
+    let mut input = String::new();
+    let read_result = {
+        let mut reader =
+            BufReader::new(tty.try_clone().context("failed to clone terminal handle")?);
+        reader.read_line(&mut input)
+    };
+    let restore_result = set_tty_echo(&tty, true);
+    writeln!(tty).ok();
+
+    read_result.context("failed to read password from terminal")?;
+    restore_result?;
+
+    let password = input.trim_end_matches(['\r', '\n']).to_string();
+    if password.contains(['\r', '\n']) {
+        bail!("password must be a single line");
+    }
+    Ok(password)
+}
+
+#[cfg(unix)]
+fn set_tty_echo(tty: &fs::File, enabled: bool) -> Result<()> {
+    let status = ProcessCommand::new("stty")
+        .arg(if enabled { "echo" } else { "-echo" })
+        .stdin(Stdio::from(
+            tty.try_clone().context("failed to clone terminal handle")?,
+        ))
+        .status()
+        .context("failed to run stty")?;
+    if !status.success() {
+        bail!("stty failed while updating terminal echo");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_secret_from_tty(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    io::stderr()
+        .flush()
+        .context("failed to flush password prompt")?;
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .context("failed to read password from stdin")?;
+    let password = input.trim_end_matches(['\r', '\n']).to_string();
+    if password.contains(['\r', '\n']) {
+        bail!("password must be a single line");
+    }
     Ok(password)
 }
 
@@ -1853,11 +1973,32 @@ fn hash_password_with_doveadm(password: &str) -> Result<String> {
     if !command_exists("doveadm") {
         bail!("doveadm is not on PATH; pass --password-hash instead");
     }
+    if password.is_empty() {
+        bail!("password must not be empty");
+    }
+    if password.contains(['\r', '\n']) {
+        bail!("password must be a single line");
+    }
 
-    let output = ProcessCommand::new("doveadm")
-        .args(["pw", "-s", "SHA512-CRYPT", "-p", password])
-        .output()
+    let mut child = ProcessCommand::new("doveadm")
+        .args(["pw", "-s", "SHA512-CRYPT"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("failed to run doveadm pw")?;
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .context("failed to open doveadm stdin")?;
+        writeln!(stdin, "{password}").context("failed to write password to doveadm")?;
+        writeln!(stdin, "{password}")
+            .context("failed to write password confirmation to doveadm")?;
+    }
+    let output = child
+        .wait_with_output()
+        .context("failed to wait for doveadm pw")?;
 
     if !output.status.success() {
         bail!(
@@ -1873,7 +2014,24 @@ fn hash_password_with_doveadm(password: &str) -> Result<String> {
     if hash.is_empty() {
         bail!("doveadm returned an empty hash");
     }
-    Ok(hash)
+    normalize_password_hash(&hash).context("doveadm returned an unsupported hash")
+}
+
+fn normalize_password_hash(hash: &str) -> Result<String> {
+    let hash = hash.trim();
+    if hash.is_empty() {
+        bail!("password hash must not be empty");
+    }
+    if let Some(rest) = hash.strip_prefix(DOVECOT_SHA512_CRYPT_PREFIX) {
+        if rest.starts_with("$6$") {
+            return Ok(format!("{DOVECOT_SHA512_CRYPT_PREFIX}{rest}"));
+        }
+        bail!("SHA512-CRYPT hash must contain $6$ after {DOVECOT_SHA512_CRYPT_PREFIX}");
+    }
+    if hash.starts_with("$6$") {
+        return Ok(format!("{DOVECOT_SHA512_CRYPT_PREFIX}{hash}"));
+    }
+    bail!("password hash must start with {DOVECOT_SHA512_CRYPT_PREFIX}$6$ or $6$");
 }
 
 #[derive(Debug)]
@@ -2317,5 +2475,35 @@ mod tests {
         let material = resolve_dkim_material(None, Some(" ABC123\n".to_string())).unwrap();
         assert_eq!(material.public_key, "ABC123");
         assert_eq!(material.dns_txt, "v=DKIM1; k=rsa; p=ABC123");
+    }
+
+    #[test]
+    fn password_hash_with_scheme_is_preserved() {
+        let hash = "{SHA512-CRYPT}$6$salt$hash";
+        assert_eq!(normalize_password_hash(hash).unwrap(), hash);
+    }
+
+    #[test]
+    fn password_hash_without_scheme_gets_dovecot_prefix() {
+        assert_eq!(
+            normalize_password_hash("$6$salt$hash").unwrap(),
+            "{SHA512-CRYPT}$6$salt$hash"
+        );
+    }
+
+    #[test]
+    fn password_hash_rejects_non_sha512_crypt() {
+        assert!(normalize_password_hash("{CRYPT}$1$salt$hash").is_err());
+    }
+
+    #[test]
+    fn doveadm_hash_includes_sha512_crypt_scheme() {
+        if !command_exists("doveadm") {
+            eprintln!("skipping doveadm integration test because doveadm is not on PATH");
+            return;
+        }
+
+        let hash = hash_password_with_doveadm("mailctl-test-password").unwrap();
+        assert!(hash.starts_with("{SHA512-CRYPT}$6$"));
     }
 }
