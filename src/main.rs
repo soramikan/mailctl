@@ -195,7 +195,13 @@ enum AliasCommands {
     #[command(about = "Create an alias")]
     Add {
         source: String,
-        destination: String,
+        #[arg(
+            value_name = "DESTINATION",
+            required = true,
+            num_args = 1..,
+            help = "Destination address; repeat positionally to create multiple aliases"
+        )]
+        destinations: Vec<String>,
         #[arg(long, help = "Create the alias as inactive")]
         inactive: bool,
     },
@@ -786,7 +792,7 @@ fn run_alias(client: &mut Client, command: AliasCommands) -> Result<CommandOutpu
             })
         }
         AliasCommands::Show { source } => {
-            let (local_part, domain) = parse_email(&source)?;
+            let (local_part, domain) = parse_alias_source(&source)?;
             let aliases = show_aliases(client, &local_part, &domain)?;
             Ok(CommandOutput {
                 text: format_aliases(&aliases),
@@ -795,31 +801,51 @@ fn run_alias(client: &mut Client, command: AliasCommands) -> Result<CommandOutpu
         }
         AliasCommands::Add {
             source,
-            destination,
+            destinations,
             inactive,
         } => {
-            let destination = destination.trim().to_string();
-            if destination.is_empty() {
-                bail!("destination must not be empty");
+            let destinations = normalize_alias_destinations(destinations)?;
+            let (local_part, domain) = parse_alias_source(&source)?;
+            let domain_id = get_domain(client, &domain)?.id;
+            let mut aliases = Vec::with_capacity(destinations.len());
+            let mut transaction = client.transaction()?;
+            for destination in destinations {
+                let row = transaction.query_one(
+                    "INSERT INTO aliases (domain_id, source, destination, active)
+                     VALUES ($1, $2, $3, $4)
+                     RETURNING id,
+                               CASE
+                                 WHEN source = '' THEN '@' || $5
+                                 ELSE source || '@' || $5
+                               END AS source,
+                               destination,
+                               $5 AS domain,
+                               source AS local_part,
+                               active",
+                    &[&domain_id, &local_part, &destination, &(!inactive), &domain],
+                )?;
+                aliases.push(row_to_alias(&row));
             }
-            let (local_part, domain) = parse_email(&source)?;
-            let row = client.query_opt(
-                "INSERT INTO aliases (domain_id, source, destination, active)
-                 SELECT id, $2, $3, $4 FROM domains WHERE name = $1
-                 RETURNING id,
-                           source || '@' || $1 AS source,
-                           destination,
-                           $1 AS domain,
-                           source AS local_part,
-                           active",
-                &[&domain, &local_part, &destination, &(!inactive)],
-            )?;
-            let row = row.with_context(|| format!("domain not found: {domain}"))?;
-            let alias = row_to_alias(&row);
-            Ok(CommandOutput {
-                text: format!("Created alias {} -> {}", alias.source, alias.destination),
-                data: json!(alias),
-            })
+            transaction.commit()?;
+            let text = if aliases.len() == 1 {
+                let alias = aliases.first().expect("alias must exist");
+                format!("Created alias {} -> {}", alias.source, alias.destination)
+            } else {
+                format!(
+                    "Created {} aliases for {}",
+                    aliases.len(),
+                    aliases
+                        .first()
+                        .map(|alias| alias.source.as_str())
+                        .unwrap_or(source.as_str())
+                )
+            };
+            let data = if aliases.len() == 1 {
+                json!(aliases.first().expect("alias must exist"))
+            } else {
+                json!(aliases)
+            };
+            Ok(CommandOutput { text, data })
         }
         AliasCommands::Enable { id } => update_alias_active(client, id, true),
         AliasCommands::Disable { id } => update_alias_active(client, id, false),
@@ -1775,7 +1801,10 @@ fn update_mailbox_active(client: &mut Client, email: &str, active: bool) -> Resu
 fn list_aliases(client: &mut Client, domain: Option<&str>, all: bool) -> Result<Vec<MailAlias>> {
     let rows = client.query(
         "SELECT aliases.id,
-                aliases.source || '@' || domains.name AS source,
+                CASE
+                  WHEN aliases.source = '' THEN '@' || domains.name
+                  ELSE aliases.source || '@' || domains.name
+                END AS source,
                 aliases.destination,
                 domains.name AS domain,
                 aliases.source AS local_part,
@@ -1793,7 +1822,10 @@ fn list_aliases(client: &mut Client, domain: Option<&str>, all: bool) -> Result<
 fn show_aliases(client: &mut Client, local_part: &str, domain: &str) -> Result<Vec<MailAlias>> {
     let rows = client.query(
         "SELECT aliases.id,
-                aliases.source || '@' || domains.name AS source,
+                CASE
+                  WHEN aliases.source = '' THEN '@' || domains.name
+                  ELSE aliases.source || '@' || domains.name
+                END AS source,
                 aliases.destination,
                 domains.name AS domain,
                 aliases.source AS local_part,
@@ -1815,7 +1847,10 @@ fn update_alias_active(client: &mut Client, id: i32, active: bool) -> Result<Com
          WHERE aliases.domain_id = domains.id
            AND aliases.id = $1
          RETURNING aliases.id,
-                   aliases.source || '@' || domains.name AS source,
+                   CASE
+                     WHEN aliases.source = '' THEN '@' || domains.name
+                     ELSE aliases.source || '@' || domains.name
+                   END AS source,
                    aliases.destination,
                    domains.name AS domain,
                    aliases.source AS local_part,
@@ -2275,6 +2310,36 @@ fn parse_email(email: &str) -> Result<(String, String)> {
     Ok((local_part.to_string(), normalize_domain(domain)?))
 }
 
+fn parse_alias_source(source: &str) -> Result<(String, String)> {
+    let source = source.trim();
+    if let Some(domain) = source.strip_prefix("*@") {
+        return Ok(("".to_string(), normalize_domain(domain)?));
+    }
+    if let Some(domain) = source.strip_prefix('@') {
+        return Ok(("".to_string(), normalize_domain(domain)?));
+    }
+    parse_email(source)
+}
+
+fn normalize_alias_destinations(destinations: Vec<String>) -> Result<Vec<String>> {
+    if destinations.is_empty() {
+        bail!("at least one destination is required");
+    }
+
+    let mut normalized = Vec::with_capacity(destinations.len());
+    for destination in destinations {
+        let destination = destination.trim().to_string();
+        if destination.is_empty() {
+            bail!("destination must not be empty");
+        }
+        if destination.contains(char::is_whitespace) {
+            bail!("destination must not contain whitespace: {destination}");
+        }
+        normalized.push(destination);
+    }
+    Ok(normalized)
+}
+
 fn validate_quota(quota_bytes: i64) -> Result<()> {
     if quota_bytes < 0 {
         bail!("quota bytes must not be negative");
@@ -2441,6 +2506,32 @@ mod tests {
     #[test]
     fn parse_email_rejects_missing_at() {
         assert!(parse_email("info.example.com").is_err());
+    }
+
+    #[test]
+    fn parse_alias_source_accepts_at_domain_catch_all() {
+        let (local, domain) = parse_alias_source("@Example.COM.").unwrap();
+        assert_eq!(local, "");
+        assert_eq!(domain, "example.com");
+    }
+
+    #[test]
+    fn parse_alias_source_accepts_star_at_domain_catch_all() {
+        let (local, domain) = parse_alias_source("*@Example.COM.").unwrap();
+        assert_eq!(local, "");
+        assert_eq!(domain, "example.com");
+    }
+
+    #[test]
+    fn normalize_alias_destinations_accepts_multiple_values() {
+        assert_eq!(
+            normalize_alias_destinations(vec![
+                " info@example.com ".to_string(),
+                "admin@example.com".to_string()
+            ])
+            .unwrap(),
+            vec!["info@example.com", "admin@example.com"]
+        );
     }
 
     #[test]

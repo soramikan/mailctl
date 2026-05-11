@@ -162,13 +162,18 @@ mailctl alias list
 mailctl alias list --domain example.com
 mailctl alias list --all
 mailctl alias add postmaster@example.com info@example.com
+mailctl alias add staff@example.com info@example.com admin@example.com
+mailctl alias add @example.com info@example.com
+mailctl alias add '*@example.com' info@example.com
 mailctl alias show postmaster@example.com
+mailctl alias show @example.com
 mailctl alias disable 1
 mailctl alias enable 1
 mailctl alias delete 1 --yes
 ```
 
-`aliases` テーブルは同じ `source` に複数行を持てるため、更新と削除は安定した `id` で行います。
+`alias add` は宛先を複数渡すと同じ `source` に対して複数行を作成します。`aliases` テーブルは同じ `source` に複数行を持てるため、更新と削除は安定した `id` で行います。
+キャッチオールは `@example.com` または `*@example.com` で指定します。DBには `source = ''` として保存され、Postfix向けビューでは `@example.com` として出力します。
 
 ## OpenDKIM管理
 
@@ -314,7 +319,10 @@ JOIN domains ON domains.id = mailboxes.domain_id
 WHERE mailboxes.active = true AND domains.active = true;
 
 CREATE VIEW postfix_aliases AS
-SELECT source || '@' || domains.name AS source,
+SELECT CASE
+           WHEN source = '' THEN '@' || domains.name
+           ELSE source || '@' || domains.name
+       END AS source,
        destination
 FROM aliases
 JOIN domains ON domains.id = aliases.domain_id
